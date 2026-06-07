@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Ultimate Live Object Scanner</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+  <style>
+    body {
+      margin: 0;
+      background: #05060a;
+      color: #f5f5f5;
+      font-family: system-ui, sans-serif;
+      display: flex;
+      height: 100vh;
+    }
+    #left {
+      flex: 2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px;
+    }
+    #right {
+      flex: 1;
+      padding: 16px;
+      background: #0b0c10;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    h1 {
+      margin: 0 0 8px;
+    }
+    #topStats {
+      display: flex;
+      gap: 16px;
+      margin-bottom: 8px;
+      font-size: 14px;
+    }
+    .statBox {
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: #111827;
+    }
+    video, canvas {
+      width: 640px;
+      height: 480px;
+      border-radius: 12px;
+      border: 2px solid #1f2937;
+    }
+    #canvasWrapper {
+      position: relative;
+    }
+    #video {
+      position: absolute;
+      top: 0;
+      left: 0;
+      opacity: 0.35;
+    }
+    #canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+    }
+    #controls {
+      margin-top: 8px;
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: none;
+      cursor: pointer;
+      background: #3b82f6;
+      color: white;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    #pokedex {
+      background: #111827;
+      border-radius: 12px;
+      padding: 10px;
+      font-size: 13px;
+    }
+    #pokedex h2 {
+      margin-top: 0;
+      font-size: 16px;
+    }
+    .entry {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .rarity-common { color: #9ca3af; }
+    .rarity-rare { color: #22c55e; }
+    .rarity-legendary { color: #f97316; }
+    #map, #radar {
+      border-radius: 12px;
+      border: 2px solid #1f2937;
+      background: #020617;
+    }
+    #mapLabel, #radarLabel {
+      font-size: 13px;
+      margin-bottom: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="left">
+    <h1>Ultimate Live Object Scanner</h1>
+    <div id="topStats">
+      <div class="statBox">Score: <span id="score">0</span></div>
+      <div class="statBox">Unique Objects: <span id="uniqueCount">0</span></div>
+      <div class="statBox">Time Left: <span id="timeLeft">60</span>s</div>
+    </div>
+
+    <div id="canvasWrapper">
+      <video id="video" autoplay playsinline></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div id="controls">
+      <button id="startBtn">Start Challenge</button>
+      <button id="stopBtn" disabled>Stop</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+  </div>
+
+  <div id="right">
+    <div id="pokedex">
+      <h2>Pokédex of Objects</h2>
+      <div id="pokedexList">No objects yet.</div>
+    </div>
+
+    <div>
+      <div id="mapLabel">Sightings Map</div>
+      <canvas id="map" width="260" height="180"></canvas>
+    </div>
+
+    <div>
+      <div id="radarLabel">Radar Scanner</div>
+      <canvas id="radar" width="260" height="180"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+
+    const mapCanvas = document.getElementById("map");
+    const mapCtx = mapCanvas.getContext("2d");
+
+    const radarCanvas = document.getElementById("radar");
+    const radarCtx = radarCanvas.getContext("2d");
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const resetBtn = document.getElementById("resetBtn");
+
+    const scoreEl = document.getElementById("score");
+    const uniqueCountEl = document.getElementById("uniqueCount");
+    const timeLeftEl = document.getElementById("timeLeft");
+    const pokedexListEl = document.getElementById("pokedexList");
+
+    canvas.width = 640;
+    canvas.height = 480;
+
+    let model = null;
+    let scanning = false;
+    let timer = null;
+    let timeLeft = 60;
+    let score = 0;
+
+    const pokedex = {}; // label -> { rarity, count }
+    const sightings = []; // { x, y, rarity }
+
+    const rarityTable = {
+      // some fun manual rarities
+      person: "common",
+      chair: "common",
+      cup: "common",
+      bottle: "common",
+      tv: "rare",
+      laptop: "rare",
+      cell_phone: "rare",
+      dog: "legendary",
+      cat: "legendary",
+      bird: "legendary"
+    };
+
+    const rarityMultiplier = {
+      common: 1,
+      rare: 3,
+      legendary: 10
+    };
+
+    function getRarity(label) {
+      return rarityTable[label] || "common";
+    }
+
+    function playNewObjectSound(rarity) {
+      const ctxAudio = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctxAudio.createOscillator();
+      const gain = ctxAudio.createGain();
+
+      osc.type = "sine";
+      const baseFreq = rarity === "legendary" ? 880 :
+                       rarity === "rare" ? 660 : 440;
+      osc.frequency.setValueAtTime(baseFreq, ctxAudio.currentTime);
+
+      gain.gain.setValueAtTime(0.001, ctxAudio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.2, ctxAudio.currentTime + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctxAudio.currentTime + 0.3);
+
+      osc.connect(gain);
+      gain.connect(ctxAudio.destination);
+      osc.start();
+      osc.stop(ctxAudio.currentTime + 0.35);
+    }
+
+    async function startCamera() {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480 }
+      });
+      video.srcObject = stream;
+      return new Promise(resolve => {
+        video.onloadedmetadata = () => resolve();
+      });
+    }
+
+    async function loadModel() {
+      if (!model) {
+        model = await cocoSsd.load();
+      }
+    }
+
+    function startTimer() {
+      timeLeft = 60;
+      timeLeftEl.textContent = timeLeft;
+      timer = setInterval(() => {
+        timeLeft--;
+        timeLeftEl.textContent = timeLeft;
+        if (timeLeft <= 0) {
+          stopScanner();
+        }
+      }, 1000);
+    }
+
+    function stopTimer() {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    async function startScanner() {
+      await startCamera();
+      await loadModel();
+      scanning = true;
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      startTimer();
+      scanLoop();
+    }
+
+    function stopScanner() {
+      scanning = false;
+      stopBtn.disabled = true;
+      startBtn.disabled = false;
+      stopTimer();
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach(t => t.stop());
+        video.srcObject = null;
+      }
+    }
+
+    function resetScanner() {
+      stopScanner();
+      score = 0;
+      scoreEl.textContent = score;
+      timeLeft = 60;
+      timeLeftEl.textContent = timeLeft;
+      for (const key in pokedex) delete pokedex[key];
+      sightings.length = 0;
+      updatePokedexUI();
+      drawMap();
+    }
+
+    async function scanLoop() {
+      if (!scanning) return;
+
+      const predictions = await model.detect(video);
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      predictions.forEach(pred => {
+        const label = pred.class;
+        const [x, y, w, h] = pred.bbox;
+        const rarity = getRarity(label);
+
+        ctx.strokeStyle =
+          rarity === "legendary" ? "#f97316" :
+          rarity === "rare" ? "#22c55e" : "#9ca3af";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x, y, w, h);
+
+        ctx.fillStyle = "#000000aa";
+        ctx.fillRect(x, y - 22, w, 22);
+        ctx.fillStyle = "#f5f5f5";
+        ctx.font = "14px system-ui";
+        ctx.fillText(`${label} (${rarity})`, x + 4, y - 6);
+
+        const centerX = x + w / 2;
+        const centerY = y + h / 2;
+
+        if (!pokedex[label]) {
+          pokedex[label] = { rarity, count: 0 };
+          playNewObjectSound(rarity);
+        }
+        pokedex[label].count += 1;
+
+        const points = rarityMultiplier[rarity] || 1;
+        score += points;
+        scoreEl.textContent = score;
+
+        sightings.push({
+          x: centerX / canvas.width,
+          y: centerY / canvas.height,
+          rarity
+        });
+      });
+
+      uniqueCountEl.textContent = Object.keys(pokedex).length;
+      updatePokedexUI();
+      drawMap();
+
+      requestAnimationFrame(scanLoop);
+    }
+
+    function updatePokedexUI() {
+      const entries = Object.entries(pokedex);
+      if (!entries.length) {
+        pokedexListEl.textContent = "No objects yet.";
+        return;
+      }
+      pokedexListEl.innerHTML = "";
+      entries.sort((a, b) => rarityMultiplier[b[1].rarity] - rarityMultiplier[a[1].rarity]);
+      entries.forEach(([label, info]) => {
+        const div = document.createElement("div");
+        div.className = "entry rarity-" + info.rarity;
+        div.innerHTML = `
+          <span>${label}</span>
+          <span>${info.rarity} · x${info.count}</span>
+        `;
+        pokedexListEl.appendChild(div);
+      });
+    }
+
+    function drawMap() {
+      mapCtx.clearRect(0, 0, mapCanvas.width, mapCanvas.height);
+      mapCtx.fillStyle = "#020617";
+      mapCtx.fillRect(0, 0, mapCanvas.width, mapCanvas.height);
+
+      sightings.slice(-200).forEach(s => {
+        const x = s.x * mapCanvas.width;
+        const y = s.y * mapCanvas.height;
+        mapCtx.beginPath();
+        mapCtx.arc(x, y, 3, 0, Math.PI * 2);
+        mapCtx.fillStyle =
+          s.rarity === "legendary" ? "#f97316" :
+          s.rarity === "rare" ? "#22c55e" : "#9ca3af";
+        mapCtx.fill();
+      });
+    }
+
+    function drawRadar() {
+      radarCtx.clearRect(0, 0, radarCanvas.width, radarCanvas.height);
+      const cx = radarCanvas.width / 2;
+      const cy = radarCanvas.height / 2;
+      const radius = Math.min(cx, cy) - 6;
+
+      radarCtx.fillStyle = "#020617";
+      radarCtx.fillRect(0, 0, radarCanvas.width, radarCanvas.height);
+
+      radarCtx.strokeStyle = "#1f2937";
+      radarCtx.lineWidth = 1;
+      for (let r = radius / 3; r <= radius; r += radius / 3) {
+        radarCtx.beginPath();
+        radarCtx.arc(cx, cy, r, 0, Math.PI * 2);
+        radarCtx.stroke();
+      }
+
+      const now = Date.now() / 1000;
+      const angle = (now * 1.5) % (Math.PI * 2);
+      radarCtx.beginPath();
+      radarCtx.moveTo(cx, cy);
+      radarCtx.lineTo(cx + radius * Math.cos(angle), cy + radius * Math.sin(angle));
+      radarCtx.strokeStyle = "#22c55e";
+      radarCtx.lineWidth = 2;
+      radarCtx.stroke();
+
+      sightings.slice(-100).forEach(s => {
+        const r = radius * 0.9;
+        const x = cx + (s.x - 0.5) * 2 * r;
+        const y = cy + (s.y - 0.5) * 2 * r;
+        radarCtx.beginPath();
+        radarCtx.arc(x, y, 3, 0, Math.PI * 2);
+        radarCtx.fillStyle =
+          s.rarity === "legendary" ? "#f97316" :
+          s.rarity === "rare" ? "#22c55e" : "#9ca3af";
+        radarCtx.fill();
+      });
+
+      requestAnimationFrame(drawRadar);
+    }
+
+    startBtn.addEventListener("click", () => {
+      if (!scanning) startScanner();
+    });
+    stopBtn.addEventListener("click", () => {
+      stopScanner();
+    });
+    resetBtn.addEventListener("click", () => {
+      resetScanner();
+    });
+
+    drawRadar();
+  </script>
+</body>
+</html>
